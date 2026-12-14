@@ -51,6 +51,9 @@ namespace Unity.Networking
         {
             var downloads = new Dictionary<string, BackgroundDownload>();
             int numDownloads = UnityBackgroundDownloadGetCount();
+            // Native URLSession task enumeration is asynchronous. -1 means still restoring.
+            if (numDownloads < 0)
+                return null;
             if (numDownloads > 0)
             {
                 IntPtr[] loadedDownloads = new IntPtr[numDownloads];

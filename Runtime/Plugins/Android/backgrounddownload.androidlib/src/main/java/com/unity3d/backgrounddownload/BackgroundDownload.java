@@ -17,13 +17,19 @@ public class BackgroundDownload {
         DownloadManager.Query query = new DownloadManager.Query();
         query.setFilterById(id);
         Cursor cursor = manager.query(query);
-        if (cursor.getCount() == 0)
-            return null;
-        cursor.moveToFirst();
-        Uri url = Uri.parse(cursor.getString(cursor.getColumnIndex(DownloadManager.COLUMN_URI)));
-        Uri dest = Uri.parse(cursor.getString(cursor.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)));
-        cursor.close();
-        return new BackgroundDownload(manager, id, url, dest);
+        if (cursor == null)
+            throw new IllegalStateException("DownloadManager query returned null for ID " + id);
+        try {
+            if (!cursor.moveToFirst())
+                return null; // Confirmed missing, not a transient query failure.
+            String urlText = cursor.getString(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_URI));
+            String destText = cursor.getString(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI));
+            if (urlText == null || destText == null)
+                throw new IllegalStateException("Missing URL or destination for ID " + id);
+            return new BackgroundDownload(manager, id, Uri.parse(urlText), Uri.parse(destText));
+        } finally {
+            cursor.close();
+        }
     }
 
     private Uri downloadUri;
@@ -76,14 +82,20 @@ public class BackgroundDownload {
         DownloadManager.Query query = new DownloadManager.Query();
         query.setFilterById(id);
         Cursor cursor = manager.query(query);
-        if (cursor.getCount() == 0) {
-            error = "Background download not found";
-            return -1;
+        if (cursor == null)
+            return 0; // Transient query failure. Keep the download pending.
+        int status;
+        int reason;
+        try {
+            if (!cursor.moveToFirst()) {
+                error = "Background download not found";
+                return -1;
+            }
+            status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+            reason = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON));
+        } finally {
+            cursor.close();
         }
-        cursor.moveToFirst();
-        int status = cursor.getInt(cursor.getColumnIndex(DownloadManager.COLUMN_STATUS));
-        int reason = cursor.getInt(cursor.getColumnIndex(DownloadManager.COLUMN_REASON));
-        cursor.close();
         switch (status)
         {
             case DownloadManager.STATUS_FAILED:
@@ -98,26 +110,32 @@ public class BackgroundDownload {
 
     public float getProgress() {
         if (error != null)
-            return 1.0f;
+            return -1.0f;
         Uri uri = manager.getUriForDownloadedFile(id);
         if (uri != null)
             return 1.0f;
         DownloadManager.Query query = new DownloadManager.Query();
         query.setFilterById(id);
         Cursor cursor = manager.query(query);
-        if (cursor.getCount() == 0) {
-            error = "Background download not found";
-            return 1.0f;
+        if (cursor == null)
+            return -1.0f;
+        long downloaded;
+        long total;
+        try {
+            if (!cursor.moveToFirst()) {
+                error = "Background download not found";
+                return -1.0f;
+            }
+            downloaded = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+            total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+        } finally {
+            cursor.close();
         }
-        cursor.moveToFirst();
-        int downloaded = cursor.getInt(cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
-        int total = cursor.getInt(cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
-        cursor.close();
-        if (downloaded <= 0)
-            return 0.0f;
         if (total <= 0)
             return -1.0f;
-        float ret = downloaded / (float)total;
+        if (downloaded <= 0)
+            return 0.0f;
+        float ret = (float)((double)downloaded / (double)total);
         if (ret < 1.0f)
             return ret;
         return 1.0f;

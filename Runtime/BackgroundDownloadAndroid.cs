@@ -1,9 +1,10 @@
-﻿#if UNITY_ANDROID
+#if UNITY_ANDROID
 
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using UnityEngine;
 
 namespace Unity.Networking
@@ -23,19 +24,20 @@ namespace Unity.Networking
 
             void downloadCompleted()
             {
-                lock (typeof(BackgroundDownload))
-                {
-                    foreach (var download in _downloads.Values)
-                        ((BackgroundDownloadAndroid) download).CheckFinished();
-                }
+                // AndroidJavaProxy callbacks may run off the Unity main thread.
+                Interlocked.Exchange(ref _completionSignal, 1);
             }
         }
 
         static Callback _finishedCallback;
+        static int _completionSignal;
+        private const float STATUS_POLL_SECONDS = 3.0f;
 
         AndroidJavaObject _download;
         long _id = 0;
         string _tempFilePath;
+        float _nextPollTime;
+        static readonly HashSet<long> _unresolvedIds = new HashSet<long>();
 
         static void SetupBackendStatics()
         {
@@ -57,16 +59,13 @@ namespace Unity.Networking
             SetupBackendStatics();
             string filePath = Path.Combine(Application.persistentDataPath, config.filePath);
             _tempFilePath = filePath + TEMP_FILE_SUFFIX;
-            if (File.Exists(filePath))
-                File.Delete(filePath);
+            // Keep the previously installed file until a complete new file can be committed.
+            // Use version/hash-specific destination paths for updates.
+            var dir = Path.GetDirectoryName(filePath);
+            if (!Directory.Exists(dir))
+                Directory.CreateDirectory(dir);
             if (File.Exists(_tempFilePath))
                 File.Delete(_tempFilePath);
-            else
-            {
-                var dir = Path.GetDirectoryName(filePath);
-                if (!Directory.Exists(dir))
-                    Directory.CreateDirectory(dir);
-            }
             string fileUri = "file://" + _tempFilePath;
             bool allowMetered = false;
             bool allowRoaming = false;
@@ -106,20 +105,13 @@ namespace Unity.Networking
 
         static BackgroundDownloadAndroid Recreate(long id)
         {
-            try
-            {
-                SetupBackendStatics();
-                var activity = _playerClass.GetStatic<AndroidJavaObject>("currentActivity");
-                var download = _backgroundDownloadClass.CallStatic<AndroidJavaObject>("recreate", activity, id);
-                if (download != null)
-                    return new BackgroundDownloadAndroid(id, download);
-            }
-            catch (Exception e)
-            {
-                Debug.LogError(string.Format("Failed to recreate background download with id {0}: {1}", id, e.Message));
-            }
-
-            return null;
+            // null: system row truly missing; exception: inconclusive and ID must be retained.
+            SetupBackendStatics();
+            var activity = _playerClass.GetStatic<AndroidJavaObject>("currentActivity");
+            var download = _backgroundDownloadClass.CallStatic<AndroidJavaObject>("recreate", activity, id);
+            if (download == null)
+                return null;
+            return new BackgroundDownloadAndroid(id, download);
         }
 
         Uri QueryDownloadUri()
@@ -129,22 +121,21 @@ namespace Unity.Networking
 
         string QueryDestinationPath(out string tempFilePath)
         {
-            string uri = _download.Call<string>("getDestinationUri");
-            string basePath = Application.persistentDataPath;
-            var pos = uri.IndexOf(basePath);
-            tempFilePath = uri.Substring(pos);
-            pos += basePath.Length;
-            if (uri[pos] == '/')
-                ++pos;
-            var suffixPos = uri.LastIndexOf(TEMP_FILE_SUFFIX);
-            if (suffixPos > 0)
-            {
-                var length = suffixPos;
-                length -= pos;
-                return uri.Substring(pos, length);
-            }
-
-            return uri.Substring(pos);
+            string rawUri = _download.Call<string>("getDestinationUri");
+            if (string.IsNullOrEmpty(rawUri))
+                throw new InvalidDataException("DownloadManager returned an empty destination URI");
+            var uri = new Uri(rawUri, UriKind.Absolute);
+            if (!uri.IsFile)
+                throw new InvalidDataException("Expected file destination URI: " + rawUri);
+            tempFilePath = Path.GetFullPath(uri.LocalPath);
+            string root = Path.GetFullPath(Application.persistentDataPath)
+                .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (!tempFilePath.StartsWith(root, StringComparison.Ordinal))
+                throw new InvalidDataException("Destination is outside persistentDataPath: " + tempFilePath);
+            if (!tempFilePath.EndsWith(TEMP_FILE_SUFFIX, StringComparison.Ordinal))
+                throw new InvalidDataException("Expected .part temporary file: " + tempFilePath);
+            string relativePart = tempFilePath.Substring(root.Length);
+            return relativePart.Substring(0, relativePart.Length - TEMP_FILE_SUFFIX.Length);
         }
 
         string GetError()
@@ -154,29 +145,42 @@ namespace Unity.Networking
 
         void CheckFinished()
         {
-            if (_status == BackgroundDownloadStatus.Downloading)
+            if (_status != BackgroundDownloadStatus.Downloading)
+                return;
+            int status = _download.Call<int>("checkFinished");
+            if (status == 1)
             {
-                int status = _download.Call<int>("checkFinished");
-                if (status == 1)
+                try
                 {
-                    if (_tempFilePath.EndsWith(TEMP_FILE_SUFFIX))
+                    if (string.IsNullOrEmpty(_tempFilePath) ||
+                        !_tempFilePath.EndsWith(TEMP_FILE_SUFFIX, StringComparison.Ordinal) ||
+                        !File.Exists(_tempFilePath))
+                        throw new IOException("Completed download has no .part file: " + _tempFilePath);
+                    string dest = _tempFilePath.Substring(0, _tempFilePath.Length - TEMP_FILE_SUFFIX.Length);
+                    if (File.Exists(dest))
                     {
-                        string filePath = _tempFilePath.Substring(0, _tempFilePath.Length - TEMP_FILE_SUFFIX.Length);
-                        if (File.Exists(_tempFilePath))
-                        {
-                            if (File.Exists(filePath))
-                                File.Delete(filePath);
-                            File.Move(_tempFilePath, filePath);
-                        }
+                        // Never delete a usable older file before the new one is committed.
+                        // On platforms without File.Replace, fail safely: use versioned paths.
+                        File.Replace(_tempFilePath, dest, null);
                     }
-
+                    else
+                    {
+                        File.Move(_tempFilePath, dest);
+                    }
+                    if (!File.Exists(dest))
+                        throw new IOException("Download commit produced no final file: " + dest);
                     _status = BackgroundDownloadStatus.Done;
                 }
-                else if (status < 0)
+                catch (Exception ex)
                 {
+                    _error = "File commit failed: " + ex.Message;
                     _status = BackgroundDownloadStatus.Failed;
-                    _error = GetError();
                 }
+            }
+            else if (status < 0)
+            {
+                _error = GetError();
+                _status = BackgroundDownloadStatus.Failed;
             }
         }
 
@@ -185,7 +189,37 @@ namespace Unity.Networking
             _download.Call("remove");
         }
 
-        public override bool keepWaiting { get { return _status == BackgroundDownloadStatus.Downloading; } }
+        void RefreshStatus()
+        {
+            if (_status != BackgroundDownloadStatus.Downloading)
+                return;
+            // Called from Unity's main thread (status/keepWaiting), never from Java proxy.
+            bool signaled = Interlocked.Exchange(ref _completionSignal, 0) != 0;
+            float now = Time.realtimeSinceStartup;
+            if (signaled)
+            {
+                // One broadcast can finish any of the pending jobs.
+                lock (typeof(BackgroundDownload))
+                {
+                    if (_downloads != null)
+                        foreach (var download in _downloads.Values)
+                            ((BackgroundDownloadAndroid)download).CheckFinished();
+                }
+            }
+            else if (now >= _nextPollTime)
+            {
+                _nextPollTime = now + STATUS_POLL_SECONDS;
+                CheckFinished();
+            }
+        }
+        public override BackgroundDownloadStatus status
+        {
+            get { RefreshStatus(); return _status; }
+        }
+        public override bool keepWaiting
+        {
+            get { RefreshStatus(); return _status == BackgroundDownloadStatus.Downloading; }
+        }
 
         protected override float GetProgress()
         {
@@ -196,42 +230,102 @@ namespace Unity.Networking
         {
             RemoveDownload();
             base.Dispose();
+            if (_download != null)
+            {
+                _download.Dispose();
+                _download = null;
+            }
         }
 
         internal static Dictionary<string, BackgroundDownload> LoadDownloads()
         {
             var downloads = new Dictionary<string, BackgroundDownload>();
             var file = Path.Combine(Application.persistentDataPath, "unity_background_downloads.dl");
-            if (File.Exists(file))
+            var backup = file + ".bak";
+            _unresolvedIds.Clear();
+            // The backup protects against process death during a non-atomic fallback write.
+            var source = File.Exists(file) ? file : backup;
+            if (File.Exists(source))
             {
-                foreach (var line in File.ReadAllLines(file))
-                    if (!string.IsNullOrEmpty(line))
+                foreach (var line in File.ReadAllLines(source))
+                {
+                    long id;
+                    if (!long.TryParse(line, out id) || id <= 0)
                     {
-                        long id = long.Parse(line);
+                        if (!string.IsNullOrWhiteSpace(line))
+                            Debug.LogError("Invalid saved background-download ID: " + line);
+                        continue;
+                    }
+                    try
+                    {
                         var dl = Recreate(id);
                         if (dl != null)
                             downloads[dl.config.filePath] = dl;
+                        // null means DownloadManager definitively has no such task.
                     }
+                    catch (Exception ex)
+                    {
+                        // Preserve id. Never discard a still-running OS job on transient failure.
+                        _unresolvedIds.Add(id);
+                        Debug.LogError("Could not restore download ID " + id + ": " + ex);
+                    }
+                }
             }
-
-            // some loads might have failed, save the actual state
             SaveDownloads(downloads);
             return downloads;
         }
-
         internal static void SaveDownloads(Dictionary<string, BackgroundDownload> downloads)
         {
             var file = Path.Combine(Application.persistentDataPath, "unity_background_downloads.dl");
-            if (downloads.Count > 0)
+            var temp = file + ".tmp";
+            var backup = file + ".bak";
+            var ids = new HashSet<long>(_unresolvedIds);
+            foreach (var dl in downloads.Values)
+                ids.Add(((BackgroundDownloadAndroid)dl)._id);
+            if (ids.Count == 0)
             {
-                var ids = new string[downloads.Count];
-                int i = 0;
-                foreach (var dl in downloads)
-                    ids[i++] = ((BackgroundDownloadAndroid)dl.Value)._id.ToString();
-                File.WriteAllLines(file, ids);
+                if (File.Exists(file)) File.Delete(file);
+                if (File.Exists(backup)) File.Delete(backup);
+                return;
             }
-            else if (File.Exists(file))
-                File.Delete(file);
+            var lines = new string[ids.Count];
+            int i = 0;
+            foreach (long id in ids)
+                lines[i++] = id.ToString();
+            File.WriteAllLines(temp, lines);
+            if (!File.Exists(file))
+            {
+                File.Move(temp, file);
+                return;
+            }
+            try
+            {
+                File.Replace(temp, file, backup);
+            }
+            catch (PlatformNotSupportedException)
+            {
+                ReplaceWithBackupFallback(file, temp, backup);
+            }
+            catch (IOException)
+            {
+                // Some Mono/Android file systems do not implement File.Replace.
+                ReplaceWithBackupFallback(file, temp, backup);
+            }
+        }
+        static void ReplaceWithBackupFallback(string file, string temp, string backup)
+        {
+            if (File.Exists(backup)) File.Delete(backup);
+            File.Move(file, backup);
+            try
+            {
+                File.Move(temp, file);
+            }
+            catch
+            {
+                if (!File.Exists(file) && File.Exists(backup))
+                    File.Move(backup, file);
+                throw;
+            }
         }
     }
 

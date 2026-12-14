@@ -129,6 +129,17 @@ namespace Unity.Networking
         /// Returns an array of currently present download.
         /// After starting an application this should be queried to pick up the downloads from previous session.
         /// </summary>
+        public static bool downloadsInitialized
+        {
+            get
+            {
+                lock (typeof(BackgroundDownload))
+                {
+                    LoadDownloads();
+                    return _downloads != null;
+                }
+            }
+        }
         public static BackgroundDownload[] backgroundDownloads
         {
             get
@@ -136,6 +147,8 @@ namespace Unity.Networking
                 lock (typeof(BackgroundDownload))
                 {
                     LoadDownloads();
+                    if (_downloads == null)
+                        return new BackgroundDownload[0]; // Initialization is still pending.
                     var ret = new BackgroundDownload[_downloads.Count];
                     int i = 0;
                     foreach (var download in _downloads)
@@ -178,6 +191,8 @@ namespace Unity.Networking
             lock (typeof(BackgroundDownload))
             {
                 LoadDownloads();
+                if (_downloads == null)
+                    throw new InvalidOperationException("BackgroundDownload restoration is still in progress; retry when downloadsInitialized is true.");
                 if (_downloads.ContainsKey(config.filePath))
                     throw new ArgumentException("Download of this file is already present");
                 var download = new BackgroundDownloadimpl(config);

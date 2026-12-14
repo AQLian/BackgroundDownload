@@ -79,6 +79,7 @@ enum
 {
     NSMutableDictionary<NSURLSessionDownloadTask*, UnityBackgroundDownload*>* backgroundDownloads;
     UnityHandleEventsForBackgroundURLSession _finishEventsHandler;
+    BOOL _restorationComplete;
 }
 
 @synthesize finishEventsHandler = _finishEventsHandler;
@@ -92,7 +93,12 @@ enum
 
 - (id)init
 {
-    backgroundDownloads = [[NSMutableDictionary<NSURLSessionDownloadTask*, UnityBackgroundDownload*> alloc] init];
+    self = [super init];
+    if (self)
+    {
+        backgroundDownloads = [[NSMutableDictionary<NSURLSessionDownloadTask*, UnityBackgroundDownload*> alloc] init];
+        _restorationComplete = NO;
+    }
     return self;
 }
 
@@ -100,18 +106,47 @@ enum
 {
     NSFileManager* fileManager;
     NSURL* destUri = GetDestinationUri(downloadTask.taskDescription, &fileManager);
-    [fileManager replaceItemAtURL: destUri withItemAtURL: location backupItemName: nil options: NSFileManagerItemReplacementUsingNewMetadataOnly resultingItemURL: nil error: nil];
-    UnityBackgroundDownload* download = [backgroundDownloads objectForKey: downloadTask];
-    download.status = kStatusDone;
+    NSError* moveError = nil;
+    BOOL directoryReady = [fileManager createDirectoryAtURL:[destUri URLByDeletingLastPathComponent]
+                                  withIntermediateDirectories:YES attributes:nil error:&moveError];
+    BOOL committed = NO;
+    if (directoryReady)
+    {
+        if ([fileManager fileExistsAtPath:destUri.path])
+        {
+            committed = [fileManager replaceItemAtURL:destUri withItemAtURL:location
+                backupItemName:nil options:0 resultingItemURL:nil error:&moveError] != nil;
+        }
+        else
+        {
+            committed = [fileManager moveItemAtURL:location toURL:destUri error:&moveError];
+        }
+    }
+    @synchronized(self)
+    {
+        UnityBackgroundDownload* download = [backgroundDownloads objectForKey:downloadTask];
+        if (download != nil)
+        {
+            download.status = committed ? kStatusDone : kStatusFailed;
+            if (!committed)
+                download.error = moveError.localizedDescription ?: @"Failed to commit downloaded file";
+        }
+    }
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error
 {
     if (error != nil)
     {
-        UnityBackgroundDownload* download = [backgroundDownloads objectForKey: (NSURLSessionDownloadTask*)task];
-        download.status = kStatusFailed;
-        download.error = error.localizedDescription;
+        @synchronized(self)
+        {
+            UnityBackgroundDownload* download = [backgroundDownloads objectForKey:(NSURLSessionDownloadTask*)task];
+            if (download != nil)
+            {
+                download.status = kStatusFailed;
+                download.error = error.localizedDescription;
+            }
+        }
     }
 }
 
@@ -129,62 +164,72 @@ enum
     NSURLSessionDownloadTask *task = [session downloadTaskWithRequest: request];
     task.taskDescription = dest;
     UnityBackgroundDownload* download = [[UnityBackgroundDownload alloc] init];
-    [backgroundDownloads setObject: download forKey: task];
+    @synchronized(self)
+    {
+        [backgroundDownloads setObject:download forKey:task];
+    }
     return task;
 }
 
 - (void)collectTasksForSession:(NSURLSession*)session
 {
     [session getTasksWithCompletionHandler:^(NSArray<NSURLSessionDataTask *> * _Nonnull dataTasks, NSArray<NSURLSessionUploadTask *> * _Nonnull uploadTasks, NSArray<NSURLSessionDownloadTask *> * _Nonnull downloadTasks) {
-        for (NSUInteger i = 0; i < downloadTasks.count; ++i)
+        @synchronized(self)
         {
-            UnityBackgroundDownload* download = [[UnityBackgroundDownload alloc] init];
-            [backgroundDownloads setObject: download forKey: downloadTasks[i]];
+            for (NSURLSessionDownloadTask* task in downloadTasks)
+            {
+                if ([backgroundDownloads objectForKey:task] == nil)
+                    [backgroundDownloads setObject:[[UnityBackgroundDownload alloc] init] forKey:task];
+            }
+            _restorationComplete = YES;
         }
     }];
 }
-
-- (NSUInteger)taskCount
+- (NSInteger)taskCount
 {
-    return backgroundDownloads.count;
+    @synchronized(self)
+    {
+        return _restorationComplete ? (NSInteger)backgroundDownloads.count : -1;
+    }
 }
 
 - (void)getAllTasks:(void**)downloads
 {
-    NSEnumerator<NSURLSessionDownloadTask*>* tasks = backgroundDownloads.keyEnumerator;
-    NSURLSessionDownloadTask* task = [tasks nextObject];
-    int i = 0;
-    while (task != nil)
+    @synchronized(self)
     {
-        downloads[i++] = (__bridge void*)task;
-        task = [tasks nextObject];
+        NSUInteger i = 0;
+        for (NSURLSessionDownloadTask* task in backgroundDownloads)
+            downloads[i++] = (__bridge void*)task;
     }
 }
 
 - (int)taskStatus:(NSURLSessionDownloadTask*)task
 {
-    UnityBackgroundDownload* download = [backgroundDownloads objectForKey:task];
-    if (download == nil)
-        return YES;
-    return download.status;
+    @synchronized(self)
+    {
+        UnityBackgroundDownload* download = [backgroundDownloads objectForKey:task];
+        return download == nil ? kStatusFailed : download.status;
+    }
 }
 
 - (NSString*)taskError:(NSURLSessionDownloadTask*)task
 {
-    UnityBackgroundDownload* download = [backgroundDownloads objectForKey:task];
-    if (download != nil)
+    @synchronized(self)
     {
-        NSString* error = download.error;
-        if (error != nil)
-            return error;
+        UnityBackgroundDownload* download = [backgroundDownloads objectForKey:task];
+        if (download != nil && download.error != nil)
+            return download.error;
     }
-    return @"Unknown error";
+    return @"Unknown or expired background task";
 }
 
 - (void)removeTask:(NSURLSessionDownloadTask*)task
 {
     [task cancel];
-    [backgroundDownloads removeObjectForKey: task];
+    @synchronized(self)
+    {
+        [backgroundDownloads removeObjectForKey:task];
+    }
 }
 
 @end
@@ -305,8 +350,11 @@ extern "C" int32_t UnityBackgroundDownloadGetStatus(void* download)
 
 extern "C" float UnityBackgroundDownloadGetProgress(void* download)
 {
-    if (UnityBackgroundDownloadGetStatus(download) != kStatusDownloading)
+    int status = UnityBackgroundDownloadGetStatus(download);
+    if (status == kStatusDone)
         return 1.0f;
+    if (status == kStatusFailed)
+        return -1.0f;
     if (UnityiOS111orNewer())
     {
         NSURLSessionDownloadTask* task = (__bridge NSURLSessionDownloadTask*)download;
